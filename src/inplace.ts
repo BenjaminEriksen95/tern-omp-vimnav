@@ -1,20 +1,17 @@
-// In-place navigator for Tern: a block cursor drawn directly on omp's real transcript.
-// The transcript's nativeBlocks() is overridden on the instance to add sibling markers next to omp's blocks; CSS
-// draws the BLOCK / V-BLOCK cursor through them, so omp's blocks are never rewritten (a rewritten finished block is
-// rebuilt by omp from scratch). TEXT modes hide the block behind a marker and show a code well with numbered rows and
-// a grapheme caret beside it. HINT labels are the only change made inside blocks; search shows its matches in TEXT.
-// The below-editor widget stays hidden; the find bar uses a native overlay; mode, position and the last key's result
-// use the status chip; only failures are toasts.
+// In-place navigator for Tern: sibling markers decorate the retained transcript without replacing its blocks.
+// TEXT modes add a numbered code well beside the selected block; hints decorate a view of the original nodes.
 
-import { type Component, extractPrintableText, matchesKey, type TUI } from "@oh-my-pi/pi-tui";
-import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome";
+import { extractPrintableText, matchesKey } from "./keys";
+import type { NativeTranscript } from "./native";
 import { collectTargets, decorate, type HintTarget, hintLabels, labelBlock } from "./hints";
 import { occurrences, type Occurrence } from "./search";
 import { displayColumn, firstNonBlank, graphemeColumn, graphemes, nextWordStart, paintCells, prevWordStart, wordEnd } from "./textops";
 
-interface Theme {
-	fg(color: string, text: string): string;
-	bold(text: string): string;
+interface DescribedView {
+	describe(cx: Cx): unknown;
+	nativeOverlay?: { role: string; anchor: string; size: string; head: undefined };
+	handleInput?(data: string): void | boolean;
+	handleNativeEvent?(event: unknown): void;
 }
 
 const NAMED: readonly string[] = ["escape", "enter", "return", "tab", "backspace", "up", "down", "left", "right", "pageUp", "pageDown", "home", "end"];
@@ -49,7 +46,7 @@ export interface InPlaceHost {
 	 * Shows a popup (in Tern a native dialog, like /btw or the model picker); returns how to close it. A `passive`
 	 * popup does not take the keyboard (and so is not modal): the find bar floats while keys keep reaching vimnav.
 	 */
-	showOverlay(component: Component, options: { anchor: "center" | "top"; width: string; maxHeight: string; passive?: boolean }): { hide(): void };
+	showOverlay(component: DescribedView, options: { anchor: "center" | "top"; width: string; maxHeight: string; passive?: boolean }): { hide(): void };
 	/** Opens `href` with the platform opener. */
 	openUrl(href: string): void;
 }
@@ -68,7 +65,7 @@ interface Blk {
 }
 
 interface Transcript {
-	children: Blk[];
+	readonly children: readonly Blk[];
 	nativeBlocks(): readonly unknown[];
 }
 
@@ -264,15 +261,11 @@ function helpKeyText(chord: string): string {
 }
 
 
-/** The live transcript container under `tui`, or undefined when unavailable. */
-export function findTranscript(tui: TUI): object | undefined {
-	return tui.children.find(c => c instanceof TranscriptContainer);
-}
 
 /** Per transcript, where the cursor was when vimnav last closed (`newest`: on the newest block then). */
 const lastCursor = new WeakMap<object, { block: Blk; newest: boolean; endInView: boolean }>();
 
-export class InPlaceNavigator implements Component {
+export class InPlaceNavigator implements DescribedView {
 	#transcript: Transcript;
 	#host: InPlaceHost;
 	#original: () => readonly unknown[];
@@ -379,8 +372,8 @@ export class InPlaceNavigator implements Component {
 	#lastRows: Rows[] = [];
 	#lastOut: unknown[] | undefined;
 
-	constructor(transcript: object, _theme: Theme, host: InPlaceHost) {
-		this.#transcript = transcript as Transcript;
+	constructor(transcript: NativeTranscript, host: InPlaceHost) {
+		this.#transcript = transcript;
 		this.#host = host;
 		this.#original = this.#transcript.nativeBlocks.bind(this.#transcript);
 		this.#refresh();
@@ -413,8 +406,7 @@ export class InPlaceNavigator implements Component {
 		this.#endHints();
 		for (const block of this.#decorations.keys()) this.#removeDecoration(block);
 		if (this.#cur) lastCursor.set(this.#transcript, { block: this.#cur, newest: this.#curIndex === this.#list.length - 1, endInView: this.#endInView });
-		// Drop the instance override so the prototype's nativeBlocks applies again.
-		Reflect.deleteProperty(this.#transcript, "nativeBlocks");
+		this.#transcript.nativeBlocks = this.#original;
 		this.#host.requestRender();
 	}
 
@@ -697,12 +689,15 @@ export class InPlaceNavigator implements Component {
 
 	// ── input ───────────────────────────────────────────────────────────────
 
-	handleInput(data: string): void {
-		if (this.#disposed) return;
+	handleInput(data: string): boolean {
+		if (this.#disposed) return false;
 		this.#refresh();
+		const capturing = this.#help !== undefined || this.#hint !== undefined || this.#search.typing || this.#pending !== "" || this.#count !== "";
+		const pasted = data.length > 1 && !data.includes("\x1b") && /^[\x20-\x7e]+$/.test(data) && keyName(data) === undefined;
+		if (!capturing && !pasted && keyName(data) === undefined) return false;
 		this.#message = "";
 		// tmux and pastes can deliver several printable keys at once: replay them one by one.
-		if (data.length > 1 && !data.includes("\x1b") && /^[\x20-\x7e]+$/.test(data)) {
+		if (pasted) {
 			for (const ch of data) {
 				this.#key(ch);
 				this.#updateStatus();
@@ -712,6 +707,7 @@ export class InPlaceNavigator implements Component {
 		}
 		this.#updateStatus();
 		this.#host.requestRender();
+		return true;
 	}
 
 	#key(data: string): void {
@@ -1536,7 +1532,7 @@ export class InPlaceNavigator implements Component {
 	}
 
 	/**
-	 * Vimnav keeps its key listener while its help sheet owns TUI focus. The find bar is passive (it never takes focus),
+	 * Vimnav keeps its key listener while its help sheet owns focus. The find bar is passive (it never takes focus),
 	 * so it does not count: a selector opened while it shows gets its keys.
 	 */
 	get ownsFocus(): boolean {
@@ -1737,9 +1733,6 @@ export class InPlaceNavigator implements Component {
 		return { k: "col", p: { hidden: true } };
 	}
 
-	render(): readonly string[] {
-		return [];
-	}
 }
 
 interface FindState {
@@ -1749,7 +1742,7 @@ interface FindState {
 	count: number;
 }
 
-class FindBar implements Component {
+class FindBar implements DescribedView {
 	nativeOverlay = { role: "omp.vimnav.find", anchor: "top", size: "sm", head: undefined };
 	#state: () => FindState;
 	#action: (event: unknown) => void;
@@ -1788,13 +1781,10 @@ class FindBar implements Component {
 		this.#action(event);
 	}
 
-	render(): readonly string[] {
-		return [];
-	}
 }
 
 /** The native key sheet owns its query; unchanged queries reuse the described tree. */
-class HelpPanel implements Component {
+class HelpPanel implements DescribedView {
 	nativeOverlay = { role: "omp.overlay.vimnav-help", anchor: "center", size: "lg", head: undefined };
 	#current: string;
 	#query = "";
@@ -1918,11 +1908,6 @@ class HelpPanel implements Component {
 		};
 	}
 
-	render(): readonly string[] {
-		return [];
-	}
-
-	invalidate(): void {}
 }
 
 /** Strips SGR backgrounds and folds bright content foregrounds into normal slots, reserving 9–15 for the well. */

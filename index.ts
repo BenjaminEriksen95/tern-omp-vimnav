@@ -21,11 +21,12 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionLiveUi } from "@oh-my-pi/pi-coding-agent";
 import { copyToClipboard } from "@oh-my-pi/pi-coding-agent";
-import { isKeyRelease, matchesKey } from "@oh-my-pi/pi-tui";
-import type { ComposerFacts, ComposerFactsSource } from "@oh-my-pi/pi-tui/status-line";
-import { findTranscript, InPlaceNavigator } from "./src/inplace";
+import { type KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
+import { isKeyRelease, matchesKey } from "./src/keys";
+import { InPlaceNavigator } from "./src/inplace";
+import { NativeTranscript, nativeView, type NativeView } from "./src/native";
 
 const STATE_FILE = join(homedir(), ".omp", "agent", "vimnav.json");
 const SHORTCUT = "alt+k";
@@ -48,28 +49,10 @@ function loadEnabled(): boolean {
 	}
 }
 
-/** omp's prompt editor: the composer-facts source behind the status chip, and whether Esc is its own right now. */
-interface PromptEditor {
-	composerFacts: ComposerFactsSource;
-	vimConsumesEscape?(): boolean;
-	isShowingAutocomplete?(): boolean;
-}
-
-function findEditor(component: unknown): PromptEditor | undefined {
-	if (!component || typeof component !== "object") return undefined;
-	const candidate = component as Partial<PromptEditor> & { children?: readonly unknown[] };
-	if (typeof candidate.composerFacts?.describeComposerFacts === "function") return candidate as PromptEditor;
-	if (Array.isArray(candidate.children)) {
-		for (const child of candidate.children) {
-			const editor = findEditor(child);
-			if (editor) return editor;
-		}
-	}
-	return undefined;
-}
 
 export default function ternOmpVimnav(pi: ExtensionAPI) {
 	let enabled = loadEnabled();
+	const transcripts = new WeakMap<ExtensionLiveUi, NativeTranscript>();
 	// `active` guards against a second open while the navigator is mounted.
 	let active = false;
 	// Closes the in-place navigator (listener + widget) while it is mounted.
@@ -115,152 +98,122 @@ export default function ternOmpVimnav(pi: ExtensionAPI) {
 	const openNavigator = async (ctx: ExtensionContext) => {
 		if (!ctx.hasUI || ctx.mode !== "tui" || active) return;
 		active = true;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		let off: (() => void) | undefined;
+		let unmount: (() => void) | undefined;
+		let navigator: InPlaceNavigator | undefined;
+		const popups = new Set<NativeView>();
+		let closed = false;
+		const closeInPlace = () => {
+			if (closed) return;
+			closed = true;
+			try {
+				off?.();
+				off = undefined;
+				navigator?.dispose();
+				navigator = undefined;
+				unmount?.();
+				unmount = undefined;
+				ctx.ui.setWidget("vimnav", undefined);
+				showStatus(ctx);
+			} finally {
+				closeActiveInPlace = undefined;
+				resolve();
+			}
+		};
+		closeActiveInPlace = closeInPlace;
 		try {
-			// Resolves once the in-place navigator is closed, or when it cannot mount.
-			await new Promise<void>(resolve => {
-				let off: (() => void) | undefined;
-				let closed = false;
-				let restoreStatusChip: (() => void) | undefined;
-				const closeInPlace = () => {
-					if (closed) return;
-					closed = true;
-					off?.();
-					restoreStatusChip?.();
-					restoreStatusChip = undefined;
-					ctx.ui.setWidget("vimnav", undefined);
-					showStatus(ctx);
-					closeActiveInPlace = undefined;
-					resolve();
+			ctx.ui.setWidget("vimnav", (ui, theme) => {
+				const live = ui.live;
+				if (!live?.native) {
+					queueMicrotask(() => {
+						closeInPlace();
+						ctx.ui.notify(IN_TERN
+							? "vimnav needs an omp build with live transcript navigation hooks"
+							: "vimnav works in Tern only", "info");
+					});
+					return new UiNode("col", { hidden: true });
+				}
+				if (navigator) return new UiNode("col", { hidden: true });
+				let transcript = transcripts.get(live);
+				if (!transcript) {
+					transcript = new NativeTranscript(live);
+					transcripts.set(live, transcript);
+				}
+				const redraw = () => {
+					transcript.invalidate();
+					for (const popup of popups) popup.invalidate();
 				};
-				closeActiveInPlace = closeInPlace;
-				// The in-place decision needs `tui`, which only the widget factory receives.
-				ctx.ui.setWidget(
-					"vimnav",
-					(tui, theme) => {
-						const transcript = tui.nativeRendering === true ? findTranscript(tui) : undefined;
-						if (!transcript) {
-							queueMicrotask(() => {
-								closeInPlace();
-								ctx.ui.notify("vimnav works in Tern only", "info");
-							});
-							return { render: () => [] };
-						}
-						restoreStatusChip?.();
-						restoreStatusChip = undefined;
-						let statusState: { mode: string; pos: string } | undefined;
-						const editor = findEditor(tui);
-						const source = editor?.composerFacts;
-						if (source) {
-							const own = Object.getOwnPropertyDescriptor(source, "describeComposerFacts");
-							const original = source.describeComposerFacts;
-							let memo: { facts: ComposerFacts; mode: string; pos: string; patched: ComposerFacts } | undefined;
-							Object.defineProperty(source, "describeComposerFacts", {
-								configurable: true,
-								writable: true,
-								enumerable: own?.enumerable ?? false,
-								value: () => {
-									const facts = original.call(source);
-									if (!statusState) return facts;
-									const { mode, pos } = statusState;
-									if (memo?.facts === facts && memo.mode === mode && memo.pos === pos) return memo.patched;
-									const extras = facts.extras;
-									// omp normalises status text (runs of spaces collapse); with its `status` segment configured, all
-									// statuses share one segment, which must keep the others' text, so only vimnav's own one is replaced.
-									const published = `VIMNAV · ${mode} ${pos}`.replace(/ +/g, " ").trim();
-									const index = extras.c?.findIndex(child =>
-										"k" in child && child.k === "seg" &&
-										child.p?.spans?.map(part => part.t).join("").replace(/ +/g, " ").trim() === published,
-									) ?? -1;
-									if (index < 0 || !extras.c) return facts;
-									const children = extras.c.slice();
-									const segment = children[index];
-									if (!segment || !("k" in segment) || segment.k !== "seg") return facts;
-									children[index] = {
-										...segment,
-										p: {
-											...segment.p,
-											role: "omp.vimnav.status",
-											spans: [{ t: mode, s: "strong accent" }, { t: pos, s: "mono" }],
-										},
-									};
-									const patched = { ...facts, extras: { ...extras, c: children } };
-									memo = { facts, mode, pos, patched };
-									return patched;
-								},
-							});
-							restoreStatusChip = () => {
-								if (own) Object.defineProperty(source, "describeComposerFacts", own);
-								else Reflect.deleteProperty(source, "describeComposerFacts");
-							};
-						}
-						const navigator = new InPlaceNavigator(transcript, theme, {
-							requestRender: () => tui.requestRender(),
-							rows: () => tui.terminal.rows,
-							copy: text => copyToClipboard(text),
-							quote: text => quoteIntoPrompt(ctx, text),
-							close: closeInPlace,
-							getToolsExpanded: () => ctx.ui.getToolsExpanded(),
-							setToolsExpanded: on => ctx.ui.setToolsExpanded(on),
-							showOverlay: (component, { passive, ...options }) => {
-								const focused = tui.getFocused();
-								const handle = tui.showOverlay(component, options);
-								if (passive) {
-									// omp gives a shown overlay the keyboard and draws a focused overlay as modal. A released entry
-									// (what omp does for a sheet the user clicked away from) stops holding the keys, so focus can go back.
-									const entry = tui.overlayStack.find(e => e.component === component);
-									if (entry) {
-										entry.released = true;
-										tui.setFocus(focused);
-									}
-								}
-								return handle;
+				navigator = new InPlaceNavigator(transcript, {
+					requestRender: redraw,
+					rows: () => ui.size().rows,
+					copy: text => copyToClipboard(text),
+					quote: text => quoteIntoPrompt(ctx, text),
+					close: closeInPlace,
+					getToolsExpanded: () => ctx.ui.getToolsExpanded(),
+					setToolsExpanded: on => ctx.ui.setToolsExpanded(on),
+					showOverlay: (component, options) => {
+						const view = nativeView({
+							describe: cx => component.describe(cx),
+							handleNativeEvent: event => component.handleNativeEvent?.(event),
+							handleInput: data => navigator?.handleInput(data) === true,
+						}, () => ui.size());
+						popups.add(view);
+						const overlay = live.showOverlay(() => new UiNode("overlay", {
+							...component.nativeOverlay,
+							modal: !options.passive,
+							children: view.node,
+							onKey: (key: KeyEvent) => {
+								if (key.kind === "release") return false;
+								const handled = navigator?.handleInput(key.raw || key.id) === true;
+								if (handled) view.invalidate();
+								return handled;
 							},
-							openUrl: href => openUrl(ctx, href),
-							status: state => {
-								statusState = state ? { mode: state.mode, pos: state.pos } : undefined;
-								if (state) ctx.ui.setStatus("vimnav", `VIMNAV · ${state.mode}  ${state.pos}`);
-								else showStatus(ctx);
-							},
-							notify: text => ctx.ui.notify(text, "warning"),
-							accent: () => theme.getColorHex("accent"),
-						});
-						const dispose = navigator.dispose.bind(navigator);
-						navigator.dispose = () => {
-							try {
-								dispose();
-							} finally {
-								closeInPlace();
-							}
-						};
-						// Keys go to vimnav, or to the prompt while it has focus (`i`); Alt+K moves them between the two, and an Esc
-						// the editor has no use for (omp's own rule for its interrupt: not leaving helix/vim Insert mode, not
-						// cancelling an operator or closing autocomplete) brings them back to vimnav's block view.
-						// A selector opened from the transcript (rewind, model picker) takes TUI focus: its keys pass through
-						// until focus returns. vimnav's own help popup also takes focus, so it is exempt.
-						const home = tui.getFocused();
-						off?.();
-						off = ctx.ui.onTerminalInput(data => {
-							if (isKeyRelease(data)) return undefined;
-							if (tui.getFocused() !== home && !navigator.ownsFocus) return undefined;
-							if (matchesKey(data, SHORTCUT)) {
-								navigator.toggleFocus();
-								return { consume: true };
-							}
-							if (navigator.promptFocused) {
-								if (!matchesKey(data, "escape") || editor?.vimConsumesEscape?.() || editor?.isShowingAutocomplete?.()) return undefined;
-								navigator.leavePrompt();
-								return { consume: true };
-							}
-							navigator.handleInput(data);
-							return { consume: true };
-						});
-						return navigator;
+						}), { passive: options.passive });
+						return { hide: () => {
+							overlay.hide();
+							popups.delete(view);
+							view.dispose();
+						} };
 					},
-					{ placement: "belowEditor" },
-				);
-			});
+					openUrl: href => openUrl(ctx, href),
+					status: state => {
+						if (state) ctx.ui.setStatus("vimnav", `VIMNAV · ${state.mode}  ${state.pos}`, {
+							role: "omp.vimnav.status",
+							spans: [{ t: state.mode, s: "strong accent" }, { t: state.pos, s: "mono" }],
+						});
+						else showStatus(ctx);
+					},
+					notify: text => ctx.ui.notify(text, "warning"),
+					accent: () => theme.hex("accent"),
+				});
+				unmount = transcript.mount(() => ui.size());
+				const home = live.focused();
+				off = ctx.ui.onTerminalInput(data => {
+					if (!navigator) return undefined;
+					try {
+						if (isKeyRelease(data)) return undefined;
+						if (matchesKey(data, SHORTCUT)) {
+							navigator.toggleFocus();
+							return { consume: true };
+						}
+						if (live.focused() !== home && !navigator.ownsFocus) return undefined;
+						if (navigator.promptFocused) {
+							if (!matchesKey(data, "escape") && !matchesKey(data, "esc")) return undefined;
+							if (live.promptConsumesEscape()) return undefined;
+							navigator.leavePrompt();
+							return { consume: true };
+						}
+						return navigator.handleInput(data) ? { consume: true } : undefined;
+					} catch {
+						return undefined;
+					}
+				});
+				return new UiNode("col", { hidden: true });
+			}, { placement: "belowEditor" });
+			await promise;
 		} finally {
-			closeActiveInPlace?.();
+			closeInPlace();
 			active = false;
 		}
 	};

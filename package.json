@@ -1,6 +1,6 @@
 {
 	"name": "tern-omp-vimnav",
-	"version": "0.3.0",
+	"version": "0.4.0",
 	"private": true,
 	"description": "Vim-style keyboard navigation of the omp chat thread in the Tern terminal",
 	"license": "MIT",
@@ -10,5 +10,13 @@
 	"bugs": { "url": "https://github.com/DinMon/tern-omp-vimnav/issues" },
 	"type": "module",
 	"files": ["index.ts", "src", "tern", "README.md", "LICENSE"],
-	"omp": { "extensions": ["./index.ts"] }
+	"omp": { "extensions": ["./index.ts"] },
+	"scripts": {
+		"check": "bun check --no-script",
+		"test": "bun test src/inplace.test.ts src/keys.test.ts"
+	},
+	"peerDependencies": {
+		"@oh-my-pi/pi-coding-agent": ">=19.2.1",
+		"@oh-my-pi/pi-tui": ">=19.2.1"
+	}
 }

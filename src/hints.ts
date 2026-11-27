@@ -50,8 +50,7 @@ interface MarkdownScan {
 
 const LABEL_MAX = 40;
 const SENTINEL = "\u2063";
-const KEY_ESCAPES: Record<string, string> = { "%": "%25", "/": "%2F", "^": "%5E" };
-const KEY_UNESCAPES: Record<string, string> = { "%25": "%", "%2F": "/", "%5E": "^" };
+const KEY_ESCAPES: Record<string, string> = { "%": "%25", "/": "%2F", "^": "%5E", "~": "%7E" };
 
 /**
  * `count` new labels that keep `used` plus themselves prefix-free (no label starts another), so labels already on
@@ -480,11 +479,11 @@ function childKeypaths(children: unknown[], parent: string): (string | null)[] {
 			return null;
 		}
 		const key = isNode(child) ? child.key : undefined;
-		const segment = key === undefined ? String(i) : key.replace(/[%/^]/g, ch => KEY_ESCAPES[ch]);
+		const segment = key === undefined ? String(i) : key.replace(/[%/^~]/g, ch => KEY_ESCAPES[ch]);
 		let path = parent === "" ? segment : `${parent}/${segment}`;
 		if (children.length > 1) {
 			if (used.has(path)) {
-				let n = 2;
+				let n = 1;
 				while (used.has(`${path}~${n}`)) n++;
 				path = `${path}~${n}`;
 			}
@@ -547,7 +546,7 @@ function ownTargets(node: Node, path: string, seen: Set<string>): Owned[] {
 				id: `act:${path}`,
 				action: {
 					kind: "action",
-					key: path.split("/").map(segment => segment.replace(/%25|%2F|%5E/g, escape => KEY_UNESCAPES[escape])).join("/"),
+					key: path,
 					act: click,
 					title,
 				},

@@ -23,7 +23,7 @@ nothing.
 
 ## Requirements
 
-- omp 18.6 or later (tested with 18.6.1)
+- An omp build based on 19.2.1 with the live transcript navigation hooks (`ExtensionUiHost.live`) and structured status segments. Stock 19.2.1 does not include these hooks.
 - Tern 0.4 or later (tested with 0.4.5), with omp running directly in a Tern pane, not inside tmux, zellij or another
   multiplexer
 
@@ -46,6 +46,19 @@ work on it. Then restart omp and turn vimnav on:
 ```
 
 The choice is saved in `~/.omp/agent/vimnav.json`. While vimnav is on, Tern's prompt shows a quiet `VIMNAV` label.
+
+### Custom omp build
+
+Build the matching omp checkout containing the navigation API changes, then use that executable to start sessions:
+
+```sh
+cd ../oh-my-pi
+bun install --frozen-lockfile
+bun --cwd packages/coding-agent run build
+./packages/coding-agent/dist/omp
+```
+
+The plugin uses the UI modules supplied by the running omp process. Installing an older `pi-tui` package does not restore the removed UI API.
 
 ## Use
 
@@ -91,12 +104,14 @@ tern plugin remove vimnav   # or: tern plugin unlink vimnav
 
 ## How it works
 
-omp describes each transcript block to Tern as a native node tree, and rebuilds a finished block from scratch whenever
-its description changes, which Tern can draw as an empty gap. vimnav therefore never rewrites omp's blocks. It
-overrides the transcript's block list to add invisible marker nodes next to them, and the stylesheet draws the cursor,
-range and scroll margins through those markers. The TEXT view is vimnav's own node, placed next to the block it shows,
-which is kept laid out at zero height so Tern keeps its content mounted. Hint labels are the one change made inside
-blocks, and only while hints are up.
+The live transcript hook provides retained UI blocks and a native decoration layer. vimnav adds invisible sibling
+markers through that layer, and the stylesheet draws the cursor, range and scroll margins through those markers.
+Unchanged blocks keep their original nodes and event handlers. The TEXT view is vimnav's own node, placed next to the
+block it shows, which is kept laid out at zero height so Tern keeps its content mounted. Hint labels decorate views of
+the blocks while hints are up. Closing vimnav removes the decoration layer and its input listener.
+
+The prompt keeps its own Vim and autocomplete Escape handling. The find bar is a passive overlay; the key sheet takes
+focus. Mode and position use a structured status segment rather than replacing the prompt editor's internal methods.
 
 ## License
 
